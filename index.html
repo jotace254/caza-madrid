@@ -1884,5 +1884,204 @@ function rVedas(){
 
 window.onload = function(){ loadS(); nav('inicio'); };
 </script>
+  <script>
+/* === PARCHE DE MEJORAS (iOS / PC / ESPECIES / PWA) === */
+(function () {
+  // 1. Inicializar nuevos campos en el estado guardado
+  const _origLoadS = window.loadS;
+  window.loadS = function () {
+    _origLoadS();
+    if (!Array.isArray(S.badSp)) S.badSp = [];
+    if (!Array.isArray(S.favs)) S.favs = [];
+    saveS();
+  };
+
+  // 2. Modo Foto Fija por defecto (como en el examen real) + hasta 15 ángulos
+  spConf.motion = false;
+
+  window.toggleVisorMotion = function () {
+    spConf.motion = !spConf.motion;
+    const q = quiz && quiz.qs[quiz.i];
+    if (q && q.spObj) renderVisorFrame(q.spObj, !spConf.motion || (quiz.immediate && quiz.a[quiz.i] !== undefined));
+    const b = document.getElementById('v-mot');
+    if (b) b.textContent = spConf.motion ? '🎬 Movimiento' : '🖼️ Foto fija';
+  };
+
+  window.initVisor = function (sp, isAnswered) {
+    clearVisorTimers();
+    vState.paused = false; vState.ended = false; vState.frame = 0; vState.burst = [];
+    const stage = document.getElementById('v-stage');
+    if (!stage) return;
+    stage.style.setProperty('--spd', spConf.spd);
+    fetchSpeciesMedia(sp).then(media => {
+      if (!document.getElementById('v-stage')) return;
+      if (media.offline || !media.photos.length) {
+        stage.innerHTML = `<div class="off-sil">
+          <div style="font-size:38px">${sp.cat === 'mayor' ? '🦌' : sp.motion === 'run' ? '🐇' : '🦅'}</div>
+          <div style="font-weight:800;font-size:15px">Modo Offline · Sin conexión a Wikimedia</div>
+          <div style="font-size:12.5px;max-width:360px;opacity:.9">Pista de campo: ${sp.traits[0]} ${sp.traits[1]}</div>
+        </div>`;
+        return;
+      }
+      vState.burst = shuffle(media.photos).slice(0, 15);
+      renderVisorFrame(sp, isAnswered || !spConf.motion);
+      if (!isAnswered && spConf.motion && vState.burst.length > 1) {
+        vState.tmrFrame = setInterval(() => {
+          if (vState.paused || vState.ended) return;
+          vState.frame = (vState.frame + 1) % vState.burst.length;
+          renderVisorFrame(sp, false);
+        }, Math.round(3400 / spConf.spd));
+      }
+      if (!isAnswered && spConf.exp > 0) {
+        vState.expLeft = spConf.exp;
+        const pFill = document.getElementById('v-pfill');
+        const hudT = document.getElementById('v-hud-t');
+        vState.tmrExp = setInterval(() => {
+          if (vState.paused || vState.ended) return;
+          vState.expLeft = Math.max(0, +(vState.expLeft - 0.25).toFixed(2));
+          if (pFill) pFill.style.width = `${Math.round(((spConf.exp - vState.expLeft) / spConf.exp) * 100)}%`;
+          if (hudT) hudT.textContent = `⏱️ ${Math.ceil(vState.expLeft)}s`;
+          if (vState.expLeft <= 0) {
+            vState.ended = true;
+            const c = document.getElementById('v-curtain');
+            if (c) c.classList.add('show');
+            clearVisorTimers();
+          }
+        }, 250);
+      }
+    });
+  };
+
+  // 3. Guardado de especies falladas + Evaluación legal real en "¿Disparas o No?"
+  function recordSpecies(spId, isOk) {
+    if (!spId) return;
+    if (!Array.isArray(S.badSp)) S.badSp = [];
+    if (isOk) S.badSp = S.badSp.filter(x => x !== spId);
+    else if (!S.badSp.includes(spId)) S.badSp.push(spId);
+    saveS();
+  }
+
+  window.startFailedSpecies = function () {
+    const pool = SPECIES_DB.filter(s => (S.badSp || []).includes(s.id));
+    if (!pool.length) { toast('¡No tienes especies falladas pendientes!'); return; }
+    const qs = shuffle(pool).map(sp => buildSpeciesQuestion(sp, 'id'));
+    quiz = { mode: 'practice', immediate: true, title: `Repaso Especies Falladas (${qs.length})`, qs, i: 0, a: {}, d: {} };
+    preloadSpecies(qs[0].spObj);
+    rQuiz();
+  };
+
+  window.toggleFav = function (qId) {
+    if (!qId) return;
+    if (!Array.isArray(S.favs)) S.favs = [];
+    if (S.favs.includes(qId)) { S.favs = S.favs.filter(x => x !== qId); toast('Quitada de dudosas'); }
+    else { S.favs.push(qId); toast('⭐ Guardada en dudosas'); }
+    saveS();
+    if (quiz) rQuiz();
+  };
+
+  window.startFavs = function () {
+    const pool = Q500.filter(q => (S.favs || []).includes(q[0]));
+    if (!pool.length) { toast('Aún no has marcado ninguna pregunta con ⭐'); return; }
+    const qs = shuffle(pool).map(q => ({ id: q[0], tema: q[1], q: q[2], opts: q[3], ans: q[4], av: q[5], sp: false }));
+    quiz = { mode: 'practice', immediate: true, title: `Preguntas Dudosas ⭐ (${qs.length})`, qs, i: 0, a: {}, d: {} };
+    rQuiz();
+  };
+
+  const _origPick = window.pick;
+  window.pick = function (idx) {
+    const q = quiz.qs[quiz.i];
+    if (q.sp && q.qType === 'shoot' && (!quiz.d || quiz.d[quiz.i] === undefined)) {
+      toast('Primero elige la decisión legal (Paso 1)');
+      return;
+    }
+    _origPick(idx);
+    if (quiz.immediate && q.sp && q.spObj) {
+      const legalOk = q.qType !== 'shoot' || (quiz.d && quiz.d[quiz.i] === q.spObj.cat);
+      recordSpecies(q.spObj.id, idx === q.ans && legalOk);
+      if (q.qType === 'shoot' && !legalOk && q.spObj.cat === 'prot') {
+        toast('⚠️ ¡Error grave! Disparaste a una especie protegida');
+      }
+    }
+  };
+
+  // 4. Inyectar botón Foto fija y Estrella ⭐ al renderizar cada pregunta
+  const _origRQuiz = window.rQuiz;
+  window.rQuiz = function () {
+    _origRQuiz();
+    const q = quiz && quiz.qs[quiz.i];
+    if (!q) return;
+    if (q.sp) {
+      const bar = document.querySelector('.visor-bar > div');
+      if (bar && !document.getElementById('v-mot')) {
+        const btn = document.createElement('button');
+        btn.id = 'v-mot';
+        btn.className = 'btn btn-o btn-sm';
+        btn.textContent = spConf.motion ? '🎬 Movimiento' : '🖼️ Foto fija';
+        btn.onclick = toggleVisorMotion;
+        bar.prepend(btn);
+      }
+    } else if (q.id) {
+      const card = document.getElementById('quiz-card');
+      const badges = card && card.firstElementChild;
+      if (badges && !document.getElementById('q-fav-btn')) {
+        const isFav = (S.favs || []).includes(q.id);
+        const btn = document.createElement('button');
+        btn.id = 'q-fav-btn';
+        btn.className = 'badge ' + (isFav ? 'b-amber' : 'b-forest');
+        btn.style.cursor = 'pointer';
+        btn.textContent = isFav ? '⭐ Dudosa' : '☆ Marcar';
+        btn.onclick = () => toggleFav(q.id);
+        badges.appendChild(btn);
+      }
+    }
+  };
+
+  // 5. Inyectar accesos rápidos en Inicio (Especies falladas y Dudosas ⭐)
+  const _origRInicio = window.rInicio;
+  window.rInicio = function () {
+    _origRInicio();
+    const wrap = document.querySelector('#app > .stack');
+    if (!wrap) return;
+    const extra = document.createElement('div');
+    extra.className = 'grid g2';
+    extra.innerHTML = `
+      <button class="card" style="text-align:left" onclick="startFailedSpecies()">
+        <div class="row"><div><strong style="color:var(--forest);font-size:15px">🦅 Especies Falladas</strong><div style="font-size:12px;color:var(--muted)">Repasa solo las especies que fallaste</div></div><span class="badge b-err">${(S.badSp || []).length}</span></div>
+      </button>
+      <button class="card" style="text-align:left" onclick="startFavs()">
+        <div class="row"><div><strong style="color:var(--amber-tx);font-size:15px">⭐ Preguntas Dudosas</strong><div style="font-size:12px;color:var(--muted)">Test exprés con tus marcadas</div></div><span class="badge b-amber">${(S.favs || []).length}</span></div>
+      </button>`;
+    wrap.insertBefore(extra, wrap.children[3] || null);
+  };
+
+  // 6. Atajos de teclado para estudiar rápido en PC (A/B/C, 1/2/3, Flechas, Enter, S)
+  document.addEventListener('keydown', function (e) {
+    if (!quiz) return;
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const k = e.key.toLowerCase();
+    const q = quiz.qs[quiz.i];
+    const has = quiz.a[quiz.i] !== undefined;
+    if (!has || !quiz.immediate) {
+      if (k === 'a' || k === '1') { pick(0); return; }
+      if (k === 'b' || k === '2') { pick(1); return; }
+      if (k === 'c' || k === '3') { pick(2); return; }
+    }
+    if (k === 'arrowright' || k === 'enter') {
+      if (quiz.i < quiz.qs.length - 1) { quiz.i++; rQuiz(); }
+      else finishQuiz();
+    } else if (k === 'arrowleft') {
+      if (quiz.i > 0) { quiz.i--; rQuiz(); }
+    } else if (k === 's' && q && !q.sp && q.id) {
+      toggleFav(q.id);
+    }
+  });
+
+  // 7. Registro de Service Worker para modo offline real en GitHub Pages / iPhone
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+})();
+</script>
 </body>
 </html>
